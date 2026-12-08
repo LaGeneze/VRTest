@@ -94,5 +94,4 @@ The tools carry frame numbers and labels from one particular recording; adjust t
 ## Not in this repository
 
 * `Diagnostics/`: headset camera recordings (hundreds of MB, pictures of the room).
-* `Backups/`: copies made before the project was under git, including the last headset-tested version.
 * `Library/`, `Temp/`, `Logs/`, `UserSettings/`, solution and project files: Unity regenerates them.

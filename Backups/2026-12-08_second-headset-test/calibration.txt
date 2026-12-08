@@ -1,0 +1,8 @@
+# Lens and mounting calibration refitted from the headset recording of 2026-12-08 01:26
+# (Analysis~/Analyze.cs). The factory values SteamVR reports for this Odyssey made the picture move up
+# to 26% too far at the edge of the lens when turning the head. Used only on the headset whose factory
+# values match the "factory" line (fx, cx of both cameras); delete this file to return to factory values.
+factory 267.156647 318.0399 269.4195 325.071747
+# fx fy cx cy  k1 k2 k3 k4  rotation(w x y z)  position(x y z)   (camera -> head, SteamVR axes)
+camera0 278.2811 278.3576 318.0399 239.4531 0.043063 0.207805 -0.19 0.07 0.965843 -0.171284 0.190893 -0.037009 -0.061896 -0.018248 -0.077786
+camera1 280.5440 280.6162 325.0717 242.7055 0.043063 0.207805 -0.19 0.07 0.961991 -0.170031 -0.211057 0.033431 0.058705 -0.018244 -0.078492
