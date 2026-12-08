@@ -136,3 +136,9 @@ crashlytics-build.properties
 
 # Auto-generated cache in Assets folder
 /[Aa]ssets/[Ss]ceneDependencyCache*
+
+# Project-specific: large local-only folders
+# Diagnostics: headset camera recordings, hundreds of MB and pictures of the room
+/Diagnostics/
+# Backups: hand-made copies from before the project was under git
+/Backups/

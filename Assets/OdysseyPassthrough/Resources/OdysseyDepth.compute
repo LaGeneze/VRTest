@@ -1,0 +1,378 @@
+// Coarse real-time stereo depth from the two headset cameras.
+//
+// Works on a grid of view directions around the head (azimuth x elevation). For each direction a
+// number of distances are tried: the 3D point is projected into both fisheye cameras and the small
+// image patches around the two projections are compared (zero-mean normalised cross correlation,
+// which tolerates the two cameras exposing differently). No rectification needed.
+// Output: inverse distance (1/m) per direction.
+
+#pragma kernel Prefilter
+#pragma kernel Cost
+#pragma kernel Select
+#pragma kernel Fill
+#pragma kernel Resolve
+#pragma kernel Certain
+#pragma kernel Occlusion
+
+#include "OdysseyCamera.hlsl"
+
+#define HYPOTHESES 64
+#define INV_NEAR 5.0    // 0.2 m
+#define INV_FAR 0.15    // 6.7 m
+
+float4 _GridSize;       // width, height
+float4 _AngleRange;     // azimuth min, azimuth max, elevation min, elevation max (radians)
+
+Texture2D<float> _Frame;
+SamplerState sampler_linear_clamp;
+
+RWTexture2D<float> _FilteredOut;
+Texture2D<float> _Filtered;
+RWStructuredBuffer<float> _CostOut;
+StructuredBuffer<float> _CostIn;
+RWTexture2D<float2> _MatchOut;     // inverse depth, confidence
+Texture2D<float2> _Match;
+int _Step;
+
+Texture2D<float> _History;
+float4x4 _CurrentToPrevious;       // head space now -> head space of the previous depth
+float4x4 _PreviousToCurrent;
+float _HistoryWeight, _FallbackInvDepth;
+RWTexture2D<float> _DepthOut;
+
+float3 Direction(float2 cell)
+{
+    float2 uv = (cell + 0.5) / _GridSize.xy;
+    float az = lerp(_AngleRange.x, _AngleRange.y, uv.x);
+    float el = lerp(_AngleRange.z, _AngleRange.w, uv.y);
+    return float3(sin(az) * cos(el), sin(el), cos(az) * cos(el));
+}
+
+float InvDepthOf(float hypothesis)
+{
+    return lerp(INV_FAR, INV_NEAR, hypothesis / (HYPOTHESES - 1));
+}
+
+float Pixel(int2 p)
+{
+    return _Frame.Load(int3(clamp(p, int2(0, 0), int2(_FrameSize.xy) - 1), 0));
+}
+
+// Band pass: a light blur against sensor noise, minus the local average, which removes the lens
+// shading and soft light gradients that would otherwise produce false matches.
+[numthreads(8, 8, 1)]
+void Prefilter(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_FrameSize.x || id.y >= (uint)_FrameSize.y) return;
+    float fine = 0, coarse = 0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++)
+            fine += Pixel(int2(id.xy) + int2(x, y)) * (2 - abs(x)) * (2 - abs(y));
+    for (int j = -2; j <= 2; j++)
+        for (int i = -2; i <= 2; i++)
+            coarse += Pixel(int2(id.xy) + int2(i, j) * 4);
+    _FilteredOut[id.xy] = fine / 16.0 - coarse / 25.0;
+}
+
+[numthreads(8, 8, 1)]
+void Cost(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_GridSize.x || id.y >= (uint)_GridSize.y) return;
+    uint offset = (id.y * (uint)_GridSize.x + id.x) * HYPOTHESES;
+    float3 d0 = Direction(id.xy);
+    // Neighbouring directions about 3 camera pixels apart span the matching patch.
+    float3 dx = Direction(float2(id.xy) + float2(0.5, 0)) - d0;
+    float3 dy = Direction(float2(id.xy) + float2(0, 0.5)) - d0;
+
+    for (uint h = 0; h < HYPOTHESES; h++)
+    {
+        float r = 1.0 / InvDepthOf(h);
+        float2 c[2], u[2], v[2];
+        bool visible = true;
+        for (int cam = 0; cam < 2; cam++)
+        {
+            float theta;
+            float2 px, pu, pv;
+            visible = ProjectToCamera(d0 * r, cam, px, theta) && visible;
+            ProjectToCamera((d0 + dx) * r, cam, pu, theta);
+            ProjectToCamera((d0 + dy) * r, cam, pv, theta);
+            float2 size = float2(_FrameSize.x * 0.5, _FrameSize.y);
+            visible = visible && all(px > 8) && all(px < size - 9);
+            c[cam] = px;
+            u[cam] = pu - px;
+            v[cam] = pv - px;
+        }
+        if (!visible)
+        {
+            _CostOut[offset + h] = -1;
+            continue;
+        }
+
+        float sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+        for (int j = -2; j <= 2; j++)
+        {
+            for (int i = -2; i <= 2; i++)
+            {
+                float a = _Filtered.SampleLevel(sampler_linear_clamp, CameraUV(c[0] + i * u[0] + j * v[0], 0), 0);
+                float b = _Filtered.SampleLevel(sampler_linear_clamp, CameraUV(c[1] + i * u[1] + j * v[1], 1), 0);
+                sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b;
+            }
+        }
+        const float n = 25.0;
+        float va = saa / n - sa * sa / (n * n);
+        float vb = sbb / n - sb * sb / (n * n);
+        float cov = sab / n - sa * sb / (n * n);
+        // The constant keeps flat, noisy patches from producing confident nonsense.
+        float zncc = cov / sqrt(va * vb + 1e-8);
+        float texture01 = saturate((min(va, vb) - 4e-6) / 4e-5);
+        _CostOut[offset + h] = 1 - zncc * texture01;
+    }
+}
+
+[numthreads(8, 8, 1)]
+void Select(uint3 id : SV_DispatchThreadID)
+{
+    int2 size = int2(_GridSize.xy);
+    if (any(int2(id.xy) >= size)) return;
+
+    float cost[HYPOTHESES];
+    float best = 10;
+    int bestH = -1;
+    for (int h = 0; h < HYPOTHESES; h++)
+    {
+        float sum = 0, count = 0;
+        for (int y = -2; y <= 2; y++)
+        {
+            for (int x = -2; x <= 2; x++)
+            {
+                int2 q = int2(id.xy) + int2(x, y);
+                if (any(q < 0) || any(q >= size)) continue;
+                float value = _CostIn[(q.y * size.x + q.x) * HYPOTHESES + h];
+                if (value < 0) continue;
+                sum += value; count++;
+            }
+        }
+        bool own = _CostIn[(id.y * size.x + id.x) * HYPOTHESES + h] >= 0;
+        cost[h] = (own && count > 8) ? sum / count : 10;
+        if (cost[h] < best) { best = cost[h]; bestH = h; }
+    }
+
+    if (bestH < 0)
+    {
+        _MatchOut[id.xy] = float2(0, 0);
+        return;
+    }
+
+    float second = 10;
+    for (int h2 = 0; h2 < HYPOTHESES; h2++)
+        if (abs(h2 - bestH) > 3) second = min(second, cost[h2]);
+
+    float refined = bestH;
+    if (bestH > 0 && bestH < HYPOTHESES - 1 && cost[bestH - 1] < 9 && cost[bestH + 1] < 9)
+    {
+        float denom = cost[bestH - 1] - 2 * best + cost[bestH + 1];
+        if (denom > 1e-5) refined += clamp(0.5 * (cost[bestH - 1] - cost[bestH + 1]) / denom, -0.5, 0.5);
+    }
+
+    // Confident only if the match is good and clearly better than the alternatives.
+    float confidence = saturate((0.65 - best) / 0.3) * saturate((second - best) / 0.08);
+    _MatchOut[id.xy] = float2(InvDepthOf(refined), confidence > 0.15 ? confidence : 0);
+}
+
+// Spreads confident depth into the holes, with shrinking step sizes.
+[numthreads(8, 8, 1)]
+void Fill(uint3 id : SV_DispatchThreadID)
+{
+    int2 size = int2(_GridSize.xy);
+    if (any(int2(id.xy) >= size)) return;
+    float2 own = _Match[id.xy];
+    float sum = own.x * own.y * 4, weight = own.y * 4;
+    for (int y = -1; y <= 1; y++)
+    {
+        for (int x = -1; x <= 1; x++)
+        {
+            int2 q = int2(id.xy) + int2(x, y) * _Step;
+            if ((x == 0 && y == 0) || any(q < 0) || any(q >= size)) continue;
+            float2 s = _Match[q];
+            float w = s.y * (abs(x) + abs(y) == 2 ? 0.5 : 1.0);
+            sum += s.x * w; weight += w;
+        }
+    }
+    if (own.y > 0.5) _MatchOut[id.xy] = own;                       // trust good matches as they are
+    else if (weight > 1e-4) _MatchOut[id.xy] = float2(sum / weight, max(own.y, 0.2 * saturate(weight)));
+    else _MatchOut[id.xy] = float2(0, 0);
+}
+
+// Falls back to the assumed distance where nothing is known and smooths over time. The previous
+// depth is looked up where this point was in the previous head pose.
+[numthreads(8, 8, 1)]
+void Resolve(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_GridSize.x || id.y >= (uint)_GridSize.y) return;
+    float2 m = _Match[id.xy];
+    float invDepth = m.y > 0 ? m.x : _FallbackInvDepth;
+
+    float3 previous = mul(_CurrentToPrevious, float4(Direction(id.xy) / invDepth, 1)).xyz;
+    float len = max(length(previous), 0.05);
+    float az = atan2(previous.x, previous.z);
+    float el = asin(clamp(previous.y / len, -1, 1));
+    float2 uv = float2((az - _AngleRange.x) / (_AngleRange.y - _AngleRange.x),
+                       (el - _AngleRange.z) / (_AngleRange.w - _AngleRange.z));
+    if (_HistoryWeight > 0 && all(uv > 0) && all(uv < 1))
+    {
+        float old = _History.SampleLevel(sampler_linear_clamp, uv, 0);
+        // The old value is a distance from where the head was then: measure it from where the head
+        // is now, or the surface lags behind whenever you move.
+        float oldHere = invDepth;
+        if (old > 0)
+        {
+            float a = lerp(_AngleRange.x, _AngleRange.y, uv.x);
+            float e = lerp(_AngleRange.z, _AngleRange.w, uv.y);
+            float3 then = float3(sin(a) * cos(e), sin(e), cos(a) * cos(e)) / old;
+            oldHere = 1.0 / max(length(mul(_PreviousToCurrent, float4(then, 1)).xyz), 0.05);
+        }
+        // Only blend when old and new agree; real changes apply at once.
+        if (abs(oldHere - invDepth) < 0.25 * max(invDepth, 0.3))
+            invDepth = lerp(invDepth, oldHere, _HistoryWeight);
+    }
+    _DepthOut[id.xy] = invDepth;
+}
+
+// ---- Occlusion: a separate, more cautious map. The picture keeps using the depth above. ----
+
+Texture2D<float> _Resolved;
+RWTexture2D<float> _CertainOut;
+Texture2D<float> _Certain;
+RWTexture2D<float> _OccludeOut;    // inverse distance of what may hide virtual objects, 0: nothing
+float4 _OccludeSize;
+float _Trim;
+float _Confidence;                 // a match must be at least this sure to hide anything
+float _HandStrength, _ForearmStrength, _RoomLimit;
+int _Classic;                      // the earlier method, kept for comparison
+
+// Tracked hands (head space), 21 joints each. Their outline is known far better than stereo can
+// measure it: skin matches poorly and the matching window makes near things look wider.
+float4 _Joints[42];
+int _HandCount;
+
+float Sure(int2 q)
+{
+    q = clamp(q, int2(0, 0), int2(_GridSize.xy) - 1);
+    float2 m = _Match[q];
+    // At full room strength depth spread into holes counts too (it keeps surfaces solid); below that,
+    // _Confidence is above the 0.2 such spread values can have, and only matched cells hide.
+    return m.y > _Confidence ? _Resolved[q] : 0;
+}
+
+// Only measured cells may hide anything; the median of 3x3 removes lone specks and holes.
+[numthreads(8, 8, 1)]
+void Certain(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_GridSize.x || id.y >= (uint)_GridSize.y) return;
+    float v[9];
+    for (int i = 0; i < 9; i++) v[i] = Sure(int2(id.xy) + int2((int)((uint)i % 3u) - 1, (int)((uint)i / 3u) - 1));
+    for (int a = 0; a < 5; a++)              // partial selection sort up to the middle
+        for (int b = a + 1; b < 9; b++)
+            if (v[b] < v[a]) { float t = v[a]; v[a] = v[b]; v[b] = t; }
+    _CertainOut[id.xy] = v[4];
+}
+
+// Stereo matching makes near things look wider than they are, by the size of its comparison window.
+// Taking the farthest value within _Trim cells takes that margin off again. Around tracked hands the
+// outline comes from the skeleton instead.
+static const int2 BONES[24] =
+{
+    int2(1, 2), int2(2, 3), int2(3, 4), int2(5, 6), int2(6, 7), int2(7, 8), int2(9, 10), int2(10, 11),
+    int2(11, 12), int2(13, 14), int2(14, 15), int2(15, 16), int2(17, 18), int2(18, 19), int2(19, 20),
+    int2(0, 1), int2(2, 5), int2(0, 5), int2(0, 9), int2(0, 13), int2(0, 17), int2(5, 9), int2(9, 13), int2(13, 17)
+};
+
+// Beside the hand, stereo depth from this much nearer to this much farther than the hand is its blur.
+#define HALO_NEAR 0.18
+#define HALO 0.14
+
+static const float2 AROUND[8] = { float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
+    float2(0.707, 0.707), float2(-0.707, 0.707), float2(0.707, -0.707), float2(-0.707, -0.707) };
+
+// The nearest surface clearly behind the hand, looked for around this direction. Used where the
+// hand's blurred stereo depth is removed: leaving nothing there drew a second outline around the hand.
+float Behind(float2 uv, float range)
+{
+    float found = 0;
+    for (int i = 0; i < 8; i++)
+    {
+        for (int r = 8; r <= 24; r += 8)
+        {
+            float s = _Certain.SampleLevel(sampler_linear_clamp, uv + AROUND[i] * r / _GridSize.xy, 0);
+            if (s > _RoomLimit && 1.0 / s > range + HALO) found = max(found, s);
+        }
+    }
+    return found;
+}
+
+// How far (metres, at that distance) a view direction passes from a bone, and how far away the bone is.
+float Beside(float3 dir, float3 p, float3 q, out float distance)
+{
+    float3 a = normalize(p), along = normalize(q) - a;
+    float t = saturate(dot(dir - a, along) / max(dot(along, along), 1e-8));
+    distance = lerp(length(p), length(q), t);
+    return length(dir - (a + along * t)) * distance;
+}
+
+float HandShape(float3 dir, float2 uv, float stereo)
+{
+    bool classic = _Classic != 0;
+    float size = classic ? 1 : lerp(0.4, 1, _HandStrength);
+    float inside = 0, removed = 0;      // removed: distance of a hand or arm whose stereo depth is taken out
+    for (int hand = 0; hand < _HandCount; hand++)
+    {
+        int at = hand * 21;
+        float3 palm = _Joints[at + 9].xyz, wrist = _Joints[at].xyz;
+        if (dot(dir, normalize(wrist)) < 0.65) continue;     // nowhere near this hand or its arm
+        float gap = 10, range = 1;
+        for (int b = 0; b < 24; b++)
+        {
+            float distance;
+            float g = Beside(dir, _Joints[at + BONES[b].x].xyz, _Joints[at + BONES[b].y].xyz, distance) - (b < 15 ? 0.011 : 0.017) * size;
+            if (g < gap) { gap = g; range = distance; }
+        }
+        bool ahead = dot(dir * range - wrist, palm - wrist) > 0;
+        if (gap <= 0 && (classic || _HandStrength > 0))
+        {
+            // At lower strength an object must also be farther behind the hand to be hidden.
+            inside = max(inside, 1.0 / (range + (classic ? 0 : (1 - _HandStrength) * 0.1)));
+            continue;
+        }
+        // Stereo's halo: something "at the hand's distance" right next to the hand.
+        if (gap < (classic ? 0.06 : 0.14) && ahead && stereo > 0 && 1.0 / stereo - range > -HALO_NEAR && 1.0 / stereo - range < (classic ? HALO_NEAR : HALO)) removed = range;
+
+        // The forearm is not tracked. It leaves the wrist roughly away from the fingers, toward the shoulder.
+        if (!classic && _ForearmStrength < 1 && !ahead && stereo > 0)
+        {
+            float3 shoulder = float3(wrist.x > 0 ? 0.18 : -0.18, -0.2, 0);
+            float3 elbow = wrist + normalize(normalize(shoulder - wrist) + normalize(wrist - palm)) * 0.28;
+            float distance;
+            float g = Beside(dir, wrist, elbow, distance);
+            if (g < 0.18 && g > 0.06 * _ForearmStrength && abs(1.0 / stereo - distance) < 0.15) removed = distance;
+        }
+    }
+    if (inside > 0) return inside;
+    if (removed > 0) return classic ? 0 : Behind(uv, removed);
+    return stereo;
+}
+
+[numthreads(8, 8, 1)]
+void Occlusion(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_OccludeSize.x || id.y >= (uint)_OccludeSize.y) return;
+    float2 uv = (id.xy + 0.5) / _OccludeSize.xy;
+    float result = _Certain.SampleLevel(sampler_linear_clamp, uv, 0);
+    if (_Trim > 0)
+    {
+        for (int i = 0; i < 8; i++)
+            result = min(result, _Certain.SampleLevel(sampler_linear_clamp, uv + AROUND[i] * _Trim / _GridSize.xy, 0));
+    }
+    if (result < _RoomLimit) result = 0;      // lower room strength: only nearer things hide
+    if (_HandCount > 0) result = HandShape(Direction(uv * _GridSize.xy - 0.5), uv, result);
+    _OccludeOut[id.xy] = result;
+}
